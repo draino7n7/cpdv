@@ -1,6 +1,7 @@
 # Catholic Public Domain Version (CPDV) Bible — JSON Edition
 
 [![Verify CPDV JSON Corpus](https://github.com/draino7n7/cpdv/actions/workflows/verify.yml/badge.svg)](https://github.com/draino7n7/cpdv/actions/workflows/verify.yml)
+[![Monthly SacredBible.org Sync Check](https://github.com/draino7n7/cpdv/actions/workflows/monthly-sync.yml/badge.svg)](https://github.com/draino7n7/cpdv/actions/workflows/monthly-sync.yml)
 [![License: Public Domain](https://img.shields.io/badge/License-Public_Domain-brightgreen.svg)](LICENSE)
 
 Complete, verified **UTF-8 JSON** encoding of all **73 books** of the **Catholic Public Domain Version (CPDV)** of the Holy Bible (*2009 Original Edition*, translated and edited by **Ronald L. Conte Jr.** from the Sixtus V and Clement VIII Latin Vulgate, using the Challoner Douay-Rheims as a guide).
@@ -53,6 +54,7 @@ cpdv/
 ├── src/
 │   ├── encode_cpdv.py              # Modern Python 3 encoder (zero third-party dependencies)
 │   ├── verify_cpdv.py              # Automated verification suite against SacredBible.org
+│   ├── sync_report.py              # Upstream verse-diff and monthly Sync Log report builder
 │   └── CPDVJSONEncoder.groovy      # Original Groovy encoder (fixed for UTF-8 and LF/CRLF)
 ├── .github/                        # GitHub Actions CI workflows & Issue/PR templates
 ├── AGENTS.md                       # Instructions and architectural guide for AI coding agents
@@ -159,6 +161,12 @@ python src/encode_cpdv.py --html-dir .cache/html
 python src/verify_cpdv.py
 ```
 If you regenerated the corpus using normalization flags (`--clean`, etc.), pass the matching flags to `verify_cpdv.py` (or `verify_cpdv.py` will automatically detect normalization settings from `CPDV-JSON/books.json`).
+
+### Automated Monthly Upstream Sync
+The GitHub Actions workflow [`.github/workflows/monthly-sync.yml`](.github/workflows/monthly-sync.yml) runs at `09:00 UTC` on the 1st of every month (and can also be run manually via `workflow_dispatch`):
+1. Downloads all 73 books live from SacredBible.org, regenerates the JSON files, and runs `src/verify_cpdv.py`.
+2. If any upstream verse changes are detected and pass verification, creates a dated `sync/sacredbible-YYYY-MM-DD` branch and opens a Pull Request with a verse-by-verse diff preview.
+3. Posts a complete status report mentioning the repository owner on the open **SacredBible.org Monthly Sync Log** issue after every run so an email summary is sent whether changes were found or not.
 
 ---
 

@@ -1,0 +1,226 @@
+name: Monthly SacredBible.org Sync Check
+
+on:
+  schedule:
+    # Runs at 09:00 UTC on the 1st day of every month
+    - cron: "0 9 1 * *"
+  workflow_dispatch:
+
+concurrency:
+  group: monthly-sacredbible-sync
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+jobs:
+  monthly-sync:
+    name: Check SacredBible.org for Updates & Send Results Report
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Fetch live HTML, regenerate JSON corpus, and verify
+        id: sync
+        run: |
+          mkdir -p .cache
+          cp CPDV-JSON/EntireBible-CPDV.json .cache/baseline_EntireBible-CPDV.json
+
+          set +e
+          python src/encode_cpdv.py --html-dir .cache/html > .cache/encode.log 2>&1
+          ENCODE_EXIT=$?
+          cat .cache/encode.log
+
+          if [ "$ENCODE_EXIT" -eq 0 ]; then
+            python src/verify_cpdv.py --html-dir .cache/html > .cache/verify.log 2>&1
+            VERIFY_EXIT=$?
+            cat .cache/verify.log
+          else
+            VERIFY_EXIT=1
+          fi
+          set -e
+
+          if [ "$ENCODE_EXIT" -ne 0 ] || [ "$VERIFY_EXIT" -ne 0 ]; then
+            git checkout -- CPDV-JSON/
+          fi
+
+          echo "encode_exit=${ENCODE_EXIT}" >> "$GITHUB_OUTPUT"
+          echo "verify_exit=${VERIFY_EXIT}" >> "$GITHUB_OUTPUT"
+
+      - name: Compare regenerated corpus against committed baseline
+        id: diff
+        if: steps.sync.outputs.encode_exit == '0' && steps.sync.outputs.verify_exit == '0'
+        env:
+          OWNER: ${{ github.repository_owner }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          python src/sync_report.py diff \
+            --baseline .cache/baseline_EntireBible-CPDV.json \
+            --current CPDV-JSON/EntireBible-CPDV.json \
+            --books-json CPDV-JSON/books.json \
+            --target-dir CPDV-JSON \
+            --json-out .cache/diff_summary.json \
+            --pr-body-out .cache/pr_body.md \
+            --owner "$OWNER" \
+            --run-url "$RUN_URL" \
+            --github-output "$GITHUB_OUTPUT"
+
+      - name: Create branch and open Pull Request if upstream changed
+        id: pr
+        if: steps.sync.outputs.encode_exit == '0' && steps.sync.outputs.verify_exit == '0' && steps.diff.outputs.has_changes == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          OWNER: ${{ github.repository_owner }}
+          BASE_BRANCH: ${{ github.ref_name }}
+          RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          gh label create "upstream-sync" \
+            --color "0E8A16" \
+            --description "Automated upstream sync from SacredBible.org" \
+            --force || true
+
+          DATE_STR=$(date -u +%Y-%m-%d)
+          EXISTING_BRANCH=$(gh pr list --label "upstream-sync" --state open --limit 1 --json headRefName --jq '.[0].headRefName // empty' 2>/dev/null || true)
+          EXISTING_URL=$(gh pr list --label "upstream-sync" --state open --limit 1 --json url --jq '.[0].url // empty' 2>/dev/null || true)
+          EXISTING_NUM=$(gh pr list --label "upstream-sync" --state open --limit 1 --json number --jq '.[0].number // empty' 2>/dev/null || true)
+
+          if [ -n "$EXISTING_BRANCH" ] && [ -n "$EXISTING_NUM" ]; then
+            git fetch origin "$EXISTING_BRANCH"
+            if git diff --quiet "origin/${EXISTING_BRANCH}" -- CPDV-JSON/; then
+              echo "Open PR #${EXISTING_NUM} already contains the exact upstream changes."
+              echo "pr_branch=${EXISTING_BRANCH}" >> "$GITHUB_OUTPUT"
+              echo "pr_url=${EXISTING_URL}" >> "$GITHUB_OUTPUT"
+              echo "pr_status=existing" >> "$GITHUB_OUTPUT"
+            else
+              mkdir -p .cache/new_json
+              cp -a CPDV-JSON/. .cache/new_json/
+              git checkout -- CPDV-JSON/
+              git checkout -B "$EXISTING_BRANCH" "origin/${EXISTING_BRANCH}"
+              cp -a .cache/new_json/. CPDV-JSON/
+              git add CPDV-JSON/
+              git commit -m "Sync upstream CPDV updates from SacredBible.org (${DATE_STR})"
+              git push origin "$EXISTING_BRANCH"
+              gh pr edit "$EXISTING_NUM" --body-file .cache/pr_body.md || true
+              echo "pr_branch=${EXISTING_BRANCH}" >> "$GITHUB_OUTPUT"
+              echo "pr_url=${EXISTING_URL}" >> "$GITHUB_OUTPUT"
+              echo "pr_status=updated" >> "$GITHUB_OUTPUT"
+            fi
+          else
+            BRANCH="sync/sacredbible-${DATE_STR}"
+            if git ls-remote --exit-code --heads origin "$BRANCH" >/dev/null 2>&1; then
+              BRANCH="sync/sacredbible-${DATE_STR}-${RUN_NUMBER}"
+            fi
+
+            git checkout -b "$BRANCH"
+            git add CPDV-JSON/
+            git commit -m "Sync upstream CPDV updates from SacredBible.org (${DATE_STR})"
+            git push -u origin "$BRANCH"
+            echo "pr_branch=${BRANCH}" >> "$GITHUB_OUTPUT"
+
+            set +e
+            PR_OUT=$(gh pr create \
+              --base "$BASE_BRANCH" \
+              --head "$BRANCH" \
+              --title "Sync upstream CPDV updates from SacredBible.org (${DATE_STR})" \
+              --body-file .cache/pr_body.md \
+              --label "upstream-sync" \
+              --assignee "$OWNER" 2>&1)
+            PR_RC=$?
+            set -e
+
+            if [ "$PR_RC" -eq 0 ]; then
+              PR_URL=$(printf '%s\n' "$PR_OUT" | tail -n 1)
+              echo "Created Pull Request: ${PR_URL}"
+              echo "pr_url=${PR_URL}" >> "$GITHUB_OUTPUT"
+              echo "pr_status=created" >> "$GITHUB_OUTPUT"
+            else
+              echo "Failed to create Pull Request:"
+              echo "$PR_OUT"
+              CLEAN_ERR=$(printf '%s' "$PR_OUT" | tr '\r\n' ' ')
+              echo "pr_error=${CLEAN_ERR}" >> "$GITHUB_OUTPUT"
+            fi
+          fi
+
+      - name: Post run report to Monthly Sync Log Issue (triggers email notification)
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          OWNER: ${{ github.repository_owner }}
+          REPO: ${{ github.repository }}
+          TRIGGER: ${{ github.event_name }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          ENCODE_EXIT: ${{ steps.sync.outputs.encode_exit }}
+          VERIFY_EXIT: ${{ steps.sync.outputs.verify_exit }}
+          PR_URL: ${{ steps.pr.outputs.pr_url }}
+          PR_STATUS: ${{ steps.pr.outputs.pr_status }}
+          PR_BRANCH: ${{ steps.pr.outputs.pr_branch }}
+          PR_ERROR: ${{ steps.pr.outputs.pr_error }}
+        run: |
+          ENCODE_RC="${ENCODE_EXIT:-1}"
+          VERIFY_RC="${VERIFY_EXIT:-1}"
+
+          python src/sync_report.py report \
+            --diff-json .cache/diff_summary.json \
+            --comment-out .cache/sync_comment.md \
+            --owner "$OWNER" \
+            --repo "$REPO" \
+            --trigger "$TRIGGER" \
+            --run-url "$RUN_URL" \
+            --encode-exit "$ENCODE_RC" \
+            --verify-exit "$VERIFY_RC" \
+            --encode-log .cache/encode.log \
+            --verify-log .cache/verify.log \
+            --pr-url "$PR_URL" \
+            --pr-status "$PR_STATUS" \
+            --pr-branch "$PR_BRANCH" \
+            --pr-error "$PR_ERROR"
+
+          cat .cache/sync_comment.md >> "$GITHUB_STEP_SUMMARY"
+
+          gh label create "sync-log" \
+            --color "1D76DB" \
+            --description "Automated monthly SacredBible.org check results" \
+            --force || true
+
+          ISSUE_NUM=$(gh issue list --label "sync-log" --state open --limit 1 --json number --jq '.[0].number // empty')
+          if [ -z "$ISSUE_NUM" ]; then
+            ISSUE_BODY=$(printf '%s\n\n%s\n' \
+              "Automated monthly check log for upstream CPDV Bible HTML updates on https://www.sacredbible.org/catholic/." \
+              "A new comment mentioning \`@${OWNER}\` is posted here every time the **Monthly SacredBible.org Sync Check** workflow runs so you receive an email summary of the results (whether upstream updates were found or not). Keep this issue **Open** and **Subscribed** to continue receiving monthly email reports.")
+
+            ISSUE_URL=$(gh issue create \
+              --title "SacredBible.org Monthly Sync Log" \
+              --label "sync-log" \
+              --assignee "$OWNER" \
+              --body "$ISSUE_BODY")
+            ISSUE_NUM="${ISSUE_URL##*/}"
+            echo "Created Sync Log Issue #${ISSUE_NUM}: ${ISSUE_URL}"
+          fi
+
+          gh issue comment "$ISSUE_NUM" --body-file .cache/sync_comment.md
+          echo "Posted run report comment to Sync Log Issue #${ISSUE_NUM}"
+
+      - name: Enforce workflow status
+        if: always()
+        env:
+          ENCODE_EXIT: ${{ steps.sync.outputs.encode_exit }}
+          VERIFY_EXIT: ${{ steps.sync.outputs.verify_exit }}
+          PR_ERROR: ${{ steps.pr.outputs.pr_error }}
+        run: |
+          ENCODE_RC="${ENCODE_EXIT:-1}"
+          VERIFY_RC="${VERIFY_EXIT:-1}"
+          if [ "$ENCODE_RC" -ne 0 ] || [ "$VERIFY_RC" -ne 0 ] || [ -n "$PR_ERROR" ]; then
+            echo "Workflow encountered an error (encode_exit=${ENCODE_RC}, verify_exit=${VERIFY_RC}, pr_error=${PR_ERROR})"
+            exit 1
+          fi
